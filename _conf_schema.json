@@ -1,0 +1,26 @@
+{
+  "proxy": {
+    "description": "代理服务器地址",
+    "type": "string",
+    "hint": "可选，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空直连。",
+    "default": ""
+  },
+  "timeout": {
+    "description": "请求超时时间（秒）",
+    "type": "int",
+    "hint": "单次 HTTP 请求超时（5~60 秒）。",
+    "default": 20
+  },
+  "user_agent": {
+    "description": "自定义 User-Agent",
+    "type": "string",
+    "hint": "留空则使用内置现代桌面浏览器 User-Agent。",
+    "default": ""
+  },
+  "default_domain": {
+    "description": "默认补全域名",
+    "type": "string",
+    "hint": "当提供无协议或短路径链接时的默认蓝奏云域名（如 www.lanzoup.com）。",
+    "default": "www.lanzoup.com"
+  }
+}
