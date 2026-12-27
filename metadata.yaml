@@ -1,5 +1,8 @@
-name: astrbot_plugin_lanzoucloud # 这是你的插件的唯一识别名。
-desc: 蓝奏云文件解析插件，支持自动检测和手动解析蓝奏云分享链接 # 插件简短描述
-version: v1.0.1 # 插件版本号。格式：v1.1.1 或者 v1.1
-author: BB0813 # 作者
-repo: https://github.com/BB0813/astrbot_plugin_lanzoucloud # 插件的仓库地址
+name: astrbot_plugin_lanzoucloud
+display_name: 蓝奏云解析
+short_desc: 异步解析蓝奏云分享链接直链，支持公开/加密链接与 WAF 降级提示。
+desc: 使用异步 httpx 解析蓝奏云（lanzou*.com）公开及加密分享链接，提取文件名、文件大小与直链地址；遇到 JS/WAF 验证拦截时返回明确的结构化降级提示（建议使用 Playwright MCP browser_navigate）。
+author: Minec
+repo: "https://github.com/Leiiii2333/astrbot_plugin_lanzoucloud-fork"
+version: v2.0.0
+astrbot_version: ">=4.26,<5"
