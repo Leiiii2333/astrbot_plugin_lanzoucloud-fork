@@ -1,14 +1,20 @@
-"""Async LanzouCloud share link parser using httpx."""
+"""Async LanzouCloud share link parser using httpx with strict SSRF protection."""
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import html
+import ipaddress
 import json
 import re
+import socket
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 DEFAULT_USER_AGENT = (
@@ -17,9 +23,84 @@ DEFAULT_USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-LANZOU_HOST_RE = re.compile(
-    r"^(?:[a-z0-9-]+\.)*(?:lanzou[a-z0-9]*|woozooo)\.com$",
-    re.IGNORECASE,
+# Explicit enumeration of known official LanzouCloud root domains.
+# Arbitrary `lanzou<alnum>.com` domains are intentionally rejected.
+ALLOWED_LANZOU_ROOT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "lanzou.com",
+        "lanzou0.com",
+        "lanzoub.com",
+        "lanzouc.com",
+        "lanzoue.com",
+        "lanzouf.com",
+        "lanzoug.com",
+        "lanzouh.com",
+        "lanzoui.com",
+        "lanzouj.com",
+        "lanzouk.com",
+        "lanzoul.com",
+        "lanzoum.com",
+        "lanzouo.com",
+        "lanzoup.com",
+        "lanzouq.com",
+        "lanzour.com",
+        "lanzous.com",
+        "lanzout.com",
+        "lanzouu.com",
+        "lanzouv.com",
+        "lanzouw.com",
+        "lanzoux.com",
+        "lanzouy.com",
+        "woozooo.com",
+    }
+)
+
+ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+ALLOWED_PORTS: frozenset[int | None] = frozenset({None, 80, 443})
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+        "metadata.goog",
+    }
+)
+BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
+
+_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+# RFC 2544 benchmark space used by Clash/Mihomo fake-ip TUN DNS.
+# Raw IP literals in this range remain blocked; only DNS answers for allowlisted
+# domains may resolve here.
+_FAKE_IP_DNS_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+_DEFAULT_DNS_TIMEOUT_SECONDS = 5.0
+_DEFAULT_MAX_REDIRECTS = 5
+_DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+# Per-request DNS-to-connection IP binding (host -> validated IP strings).
+_PINNED_HOST_IPS: contextvars.ContextVar[dict[str, tuple[str, ...]] | None] = (
+    contextvars.ContextVar("lanzou_pinned_host_ips", default=None)
 )
 
 WAF_STATUS_CODES = {403, 429, 503}
@@ -45,6 +126,245 @@ DELETED_MARKERS = (
     "来晚啦",
     "已被删除",
 )
+
+
+class LanzouSSRFError(ValueError):
+    """Raised when a URL violates the LanzouCloud host allowlist or SSRF policy."""
+
+
+def _normalize_host(raw_host: str) -> str:
+    host = (raw_host or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host.rstrip(".")
+
+
+def _try_parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _is_blocked_hostname(host: str) -> bool:
+    if host in BLOCKED_HOSTNAMES:
+        return True
+    return any(host.endswith(suffix) for suffix in BLOCKED_HOST_SUFFIXES)
+
+
+def _is_blocked_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_fake_ip_dns: bool = False,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_blocked_ip(ip.ipv4_mapped, allow_fake_ip_dns=allow_fake_ip_dns)
+    if allow_fake_ip_dns and ip.version == 4 and ip in _FAKE_IP_DNS_NETWORK:
+        return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    for net in _BLOCKED_NETWORKS:
+        if ip.version == net.version and ip in net:
+            return True
+    return False
+
+
+def is_allowed_lanzou_host(raw_host: str) -> bool:
+    """Return True only for known official LanzouCloud domains and their subdomains."""
+    host = _normalize_host(raw_host)
+    if not host or len(host) > 253 or _try_parse_ip(host) is not None:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or any(not _HOST_LABEL_RE.match(label) for label in labels):
+        return False
+    return any(
+        host == root or host.endswith(f".{root}")
+        for root in ALLOWED_LANZOU_ROOT_DOMAINS
+    )
+
+
+async def _resolve_host_ips(
+    host: str,
+    *,
+    timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise LanzouSSRFError(f"DNS 解析超时，已拒绝访问: {host}") from exc
+    except OSError as exc:
+        raise LanzouSSRFError(f"DNS 解析失败，已拒绝访问: {host} ({exc})") from exc
+
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = sockaddr[0]
+        if isinstance(raw_ip, str) and "%" in raw_ip:
+            raw_ip = raw_ip.split("%", 1)[0]
+        if raw_ip in seen:
+            continue
+        seen.add(raw_ip)
+        parsed = _try_parse_ip(raw_ip)
+        if parsed is not None:
+            ips.append(parsed)
+
+    if not ips:
+        raise LanzouSSRFError(f"域名未返回有效 IP，已拒绝访问: {host}")
+    return ips
+
+
+class _PinnedIPNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend that binds TCP connections to pre-validated IPs.
+
+    httpcore passes the original hostname to ``start_tls(server_hostname=...)``
+    after ``connect_tcp`` returns, so TLS SNI and certificate hostname checks
+    stay intact while DNS rebinding between validation and connect is eliminated.
+    """
+
+    def __init__(
+        self,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+        *,
+        resolver: Callable[[str], Any] | None = None,
+        dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
+    ) -> None:
+        self._inner = inner or httpcore.AnyIOBackend()
+        self._resolver = resolver
+        self._dns_timeout_seconds = dns_timeout_seconds
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = _normalize_host(host)
+        if port not in {80, 443}:
+            raise LanzouSSRFError(f"已拦截非标准端口连接: {norm_host}:{port}")
+
+        pinned_map = _PINNED_HOST_IPS.get()
+        if pinned_map and norm_host in pinned_map:
+            candidate_ips = pinned_map[norm_host]
+        else:
+            if not is_allowed_lanzou_host(norm_host):
+                raise LanzouSSRFError(f"已拦截未授权主机连接: {norm_host}")
+            resolved = await _validate_host_dns(
+                norm_host,
+                resolver=self._resolver,
+                dns_timeout_seconds=self._dns_timeout_seconds,
+            )
+            candidate_ips = tuple(str(ip) for ip in resolved)
+
+        last_exc: Exception | None = None
+        for ip_str in candidate_ips:
+            parsed = _try_parse_ip(ip_str)
+            if parsed is None or _is_blocked_ip(parsed, allow_fake_ip_dns=True):
+                raise LanzouSSRFError(f"已拦截受保护目标 IP: {ip_str}")
+            try:
+                return await self._inner.connect_tcp(
+                    host=ip_str,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise LanzouSSRFError(f"无可用的安全目标 IP: {norm_host}")
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise LanzouSSRFError("禁止通过 Unix Socket 发起蓝奏云请求")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """AsyncHTTPTransport backed by a DNS-pinned httpcore connection pool."""
+
+    def __init__(
+        self,
+        *,
+        resolver: Callable[[str], Any] | None = None,
+        dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
+        verify: Any = True,
+    ) -> None:
+        super().__init__(
+            verify=verify,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=0),
+        )
+        ssl_context = httpx.create_ssl_context(verify=verify, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=20,
+            max_keepalive_connections=0,
+            network_backend=_PinnedIPNetworkBackend(
+                resolver=resolver,
+                dns_timeout_seconds=dns_timeout_seconds,
+            ),
+        )
+
+
+async def _validate_host_dns(
+    host: str,
+    *,
+    resolver: Callable[[str], Any] | None = None,
+    dns_timeout_seconds: float = _DEFAULT_DNS_TIMEOUT_SECONDS,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    if resolver is not None:
+        resolved_raw = await resolver(host)
+        ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        for item in resolved_raw:
+            parsed = (
+                item
+                if isinstance(item, (ipaddress.IPv4Address, ipaddress.IPv6Address))
+                else _try_parse_ip(str(item))
+            )
+            if parsed is not None:
+                ips.append(parsed)
+        if not ips:
+            raise LanzouSSRFError(f"域名未返回有效 IP，已拒绝访问: {host}")
+    else:
+        ips = await _resolve_host_ips(host, timeout_seconds=dns_timeout_seconds)
+
+    for ip in ips:
+        if _is_blocked_ip(ip, allow_fake_ip_dns=True):
+            raise LanzouSSRFError(f"域名 {host} 解析到受保护地址 {ip}，已拦截")
+    return ips
+
+
+@dataclass(slots=True)
+class _SafeResponse:
+    """Bounded HTTP response returned by ``_request_safe``."""
+
+    status_code: int
+    url: str
+    headers: httpx.Headers
+    text: str
 
 
 @dataclass(slots=True)
@@ -116,17 +436,29 @@ class LanzouClient:
         user_agent: str = "",
         default_domain: str = "www.lanzoup.com",
         transport: httpx.AsyncBaseTransport | None = None,
+        resolver: Callable[[str], Any] | None = None,
+        max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         self.proxy = proxy.strip()
         self.timeout = max(5.0, min(float(timeout or 20.0), 60.0))
         self.user_agent = user_agent.strip() or DEFAULT_USER_AGENT
-        self.default_domain = (default_domain or "www.lanzoup.com").strip().strip("/")
-        self._client = httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=httpx.Timeout(self.timeout),
-            proxy=self.proxy or None,
-            transport=transport,
-            headers={
+        cleaned_default = _normalize_host((default_domain or "www.lanzoup.com").strip().strip("/"))
+        if not is_allowed_lanzou_host(cleaned_default):
+            raise LanzouSSRFError(f"不受信任的默认蓝奏云域名: {default_domain}")
+        self.default_domain = cleaned_default
+        self._resolver = resolver
+        self._max_redirects = max(0, min(int(max_redirects), 10))
+        self._max_response_bytes = max(65536, int(max_response_bytes))
+
+        effective_transport = transport
+        if effective_transport is None and not self.proxy:
+            effective_transport = _PinnedAsyncHTTPTransport(resolver=self._resolver)
+
+        client_kwargs: dict[str, Any] = {
+            "follow_redirects": False,
+            "timeout": httpx.Timeout(self.timeout),
+            "headers": {
                 "User-Agent": self.user_agent,
                 "Accept": (
                     "text/html,application/xhtml+xml,application/xml;q=0.9,"
@@ -134,40 +466,172 @@ class LanzouClient:
                 ),
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             },
-        )
+        }
+        if effective_transport is not None:
+            client_kwargs["transport"] = effective_transport
+        if self.proxy:
+            client_kwargs["proxy"] = self.proxy
+
+        self._client = httpx.AsyncClient(**client_kwargs)
 
     async def close(self) -> None:
         """Close underlying async HTTP client."""
         await self._client.aclose()
 
     def normalize_url(self, raw_url: str) -> str:
-        """Normalize a Lanzou share link while preserving dynamic lanzou*.com domains."""
+        """Normalize a Lanzou share link and strictly enforce the official domain allowlist."""
         text = (raw_url or "").strip()
         if not text:
             raise ValueError("链接不能为空")
 
-        if not re.match(r"^https?://", text, re.IGNORECASE):
+        if not re.match(r"^[a-z][a-z0-9+.-]*://", text, re.IGNORECASE):
             if text.startswith("//"):
                 text = f"https:{text}"
             elif "/" in text and "." in text.split("/", 1)[0]:
                 text = f"https://{text}"
+            elif "." in text and "/" not in text:
+                text = f"https://{text}"
             else:
                 text = f"https://{self.default_domain}/{text.lstrip('/')}"
 
-        parsed = urlparse(text)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"无效的蓝奏云链接: {raw_url}")
+        parsed = urlsplit(text)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ALLOWED_SCHEMES or not parsed.netloc:
+            raise LanzouSSRFError(f"仅允许 http/https 蓝奏云链接: {raw_url}")
+        if parsed.username is not None or parsed.password is not None:
+            raise LanzouSSRFError("禁止使用包含用户名或密码的 URL")
 
-        host = parsed.netloc.split(":", 1)[0].lower()
-        if not LANZOU_HOST_RE.match(host):
-            # Preserve path if caller passed a legacy short-domain or custom mirror only if path looks like share id
-            if parsed.path and parsed.path != "/":
-                return f"https://{self.default_domain}{parsed.path}" + (
-                    f"?{parsed.query}" if parsed.query else ""
-                )
-            raise ValueError(f"非蓝奏云域名: {parsed.netloc}")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise LanzouSSRFError(f"无效端口: {raw_url}") from exc
+        if port not in ALLOWED_PORTS:
+            raise LanzouSSRFError(f"已拦截非标准端口: {port}")
 
-        return parsed._replace(scheme="https").geturl()
+        host = _normalize_host(parsed.hostname or "")
+        if not host or _is_blocked_hostname(host) or not is_allowed_lanzou_host(host):
+            raise LanzouSSRFError(f"非受信任的蓝奏云域名: {host or parsed.netloc}")
+
+        normalized_netloc = host if port in (None, 443) else f"{host}:{port}"
+        return parsed._replace(scheme="https", netloc=normalized_netloc).geturl()
+
+    async def _validate_url(
+        self,
+        url: str,
+        *,
+        require_lanzou_host: bool = True,
+    ) -> tuple[str, str, tuple[str, ...]]:
+        """Validate URL syntax, allowlist host, port, and DNS resolution."""
+        cleaned = (url or "").strip()
+        if not cleaned:
+            raise LanzouSSRFError("URL 不能为空")
+
+        parsed = urlsplit(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ALLOWED_SCHEMES:
+            raise LanzouSSRFError(f"仅允许 http/https 协议，已拦截: {scheme or 'unknown'}://")
+        if parsed.username is not None or parsed.password is not None:
+            raise LanzouSSRFError("禁止使用包含用户名或密码的 URL")
+
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise LanzouSSRFError(f"无效端口: {cleaned}") from exc
+        if port not in ALLOWED_PORTS:
+            raise LanzouSSRFError(f"已拦截非标准端口: {port}")
+
+        host = _normalize_host(parsed.hostname or "")
+        if not host:
+            raise LanzouSSRFError("URL 缺少有效主机名")
+        if _is_blocked_hostname(host):
+            raise LanzouSSRFError(f"已拦截受保护的本地/内网主机名: {host}")
+
+        literal_ip = _try_parse_ip(host)
+        if literal_ip is not None:
+            if require_lanzou_host or _is_blocked_ip(literal_ip, allow_fake_ip_dns=False):
+                raise LanzouSSRFError(f"已拦截 IP 地址访问: {literal_ip}")
+            return cleaned, host, (str(literal_ip),)
+
+        if require_lanzou_host and not is_allowed_lanzou_host(host):
+            raise LanzouSSRFError(f"已拦截非蓝奏云官方域名: {host}")
+
+        ips = await _validate_host_dns(host, resolver=self._resolver)
+        return cleaned, host, tuple(str(ip) for ip in ips)
+
+    async def _request_safe(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        data: dict[str, Any] | None = None,
+        follow_redirects: bool = True,
+    ) -> _SafeResponse:
+        """Issue an HTTP request with per-hop allowlist + DNS validation and IP pinning."""
+        current_method = method.upper()
+        current_url = url
+        current_headers = dict(headers or {})
+        current_data = data
+        max_hops = self._max_redirects if follow_redirects else 0
+
+        for _ in range(max_hops + 1):
+            safe_url, host, pinned_ips = await self._validate_url(
+                current_url,
+                require_lanzou_host=True,
+            )
+            token = _PINNED_HOST_IPS.set({host: pinned_ips})
+            try:
+                async with self._client.stream(
+                    current_method,
+                    safe_url,
+                    headers=current_headers,
+                    data=current_data,
+                ) as resp:
+                    status_code = resp.status_code
+                    resp_headers = resp.headers
+                    resp_url = str(resp.url)
+
+                    if follow_redirects and status_code in _REDIRECT_STATUSES:
+                        location = (resp_headers.get("Location") or "").strip()
+                        if not location:
+                            raise LanzouSSRFError("重定向响应缺少 Location")
+                        next_url = urljoin(resp_url, location)
+                        await self._validate_url(next_url, require_lanzou_host=True)
+                        if status_code == 303 or (
+                            status_code in {301, 302} and current_method == "POST"
+                        ):
+                            current_method = "GET"
+                            current_data = None
+                            current_headers.pop("Origin", None)
+                            current_headers.pop("Content-Type", None)
+                        current_url = next_url
+                        continue
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > self._max_response_bytes:
+                            raise LanzouSSRFError(
+                                f"响应体积超过上限 ({self._max_response_bytes} bytes)"
+                            )
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                    encoding = resp.encoding or "utf-8"
+                    try:
+                        text = raw_bytes.decode(encoding, errors="replace")
+                    except LookupError:
+                        text = raw_bytes.decode("utf-8", errors="replace")
+                    return _SafeResponse(
+                        status_code=status_code,
+                        url=resp_url,
+                        headers=resp_headers,
+                        text=text,
+                    )
+            finally:
+                _PINNED_HOST_IPS.reset(token)
+
+        raise LanzouSSRFError(f"重定向次数超过上限 ({self._max_redirects})")
 
     @staticmethod
     def _is_waf_response(status_code: int, body: str) -> tuple[bool, str]:
@@ -338,8 +802,11 @@ class LanzouClient:
         return ""
 
     async def _resolve_direct_redirect(self, download_url: str) -> str:
+        # Enforce allowlist + SSRF checks BEFORE contacting the relay download_url.
+        await self._validate_url(download_url, require_lanzou_host=True)
         try:
-            resp = await self._client.get(
+            resp = await self._request_safe(
+                "GET",
                 download_url,
                 follow_redirects=False,
                 headers={
@@ -347,11 +814,15 @@ class LanzouClient:
                     "Upgrade-Insecure-Requests": "1",
                 },
             )
-            if resp.status_code in {301, 302, 303, 307, 308}:
+            if resp.status_code in _REDIRECT_STATUSES:
                 location = resp.headers.get("Location", "").strip()
                 if location:
-                    resolved = urljoin(str(resp.url), location)
+                    resolved = urljoin(resp.url, location)
+                    # Do not follow the CDN redirect, but still reject internal/non-http(s) targets.
+                    await self._validate_url(resolved, require_lanzou_host=False)
                     return re.sub(r"([?&])pid=[^&]*&?", r"\1", resolved).rstrip("?&")
+        except LanzouSSRFError:
+            raise
         except httpx.HTTPError:
             pass
         return download_url
@@ -363,14 +834,17 @@ class LanzouClient:
         except ValueError as exc:
             return LanzouParseResult(status="error", share_url=url, message=str(exc))
 
-        parsed_target = urlparse(target_url)
+        parsed_target = urlsplit(target_url)
         origin = f"{parsed_target.scheme}://{parsed_target.netloc}"
 
         try:
-            page_resp = await self._client.get(
+            page_resp = await self._request_safe(
+                "GET",
                 target_url,
                 headers={"Referer": f"{origin}/"},
             )
+        except LanzouSSRFError as exc:
+            return LanzouParseResult(status="error", share_url=target_url, message=str(exc))
         except httpx.TimeoutException:
             return LanzouParseResult(
                 status="error",
@@ -384,8 +858,8 @@ class LanzouClient:
                 message=f"请求蓝奏云页面失败: {exc}",
             )
 
-        effective_url = str(page_resp.url)
-        eff_parsed = urlparse(effective_url)
+        effective_url = page_resp.url
+        eff_parsed = urlsplit(effective_url)
         eff_origin = f"{eff_parsed.scheme}://{eff_parsed.netloc}"
         page_html = page_resp.text
 
@@ -446,9 +920,20 @@ class LanzouClient:
                 )
 
             try:
-                iframe_resp = await self._client.get(
+                # Re-validate iframe target host + DNS + IP before requesting.
+                await self._validate_url(iframe_url, require_lanzou_host=True)
+                iframe_resp = await self._request_safe(
+                    "GET",
                     iframe_url,
                     headers={"Referer": effective_url},
+                )
+            except LanzouSSRFError as exc:
+                return LanzouParseResult(
+                    status="error",
+                    share_url=effective_url,
+                    name=name,
+                    size=size,
+                    message=f"内嵌下载页目标不安全，已拦截: {exc}",
                 )
             except httpx.HTTPError as exc:
                 return LanzouParseResult(
@@ -476,11 +961,14 @@ class LanzouClient:
                     size=size,
                 )
             file_id, post_data = extracted
-            referer_url = str(iframe_resp.url)
+            referer_url = iframe_resp.url
 
         ajax_url = f"{eff_origin}/ajaxm.php?file={file_id}"
         try:
-            ajax_resp = await self._client.post(
+            # Re-validate ajaxm.php POST target host + DNS + IP before sending form data.
+            await self._validate_url(ajax_url, require_lanzou_host=True)
+            ajax_resp = await self._request_safe(
+                "POST",
                 ajax_url,
                 data=post_data,
                 headers={
@@ -488,6 +976,14 @@ class LanzouClient:
                     "Origin": eff_origin,
                     "X-Requested-With": "XMLHttpRequest",
                 },
+            )
+        except LanzouSSRFError as exc:
+            return LanzouParseResult(
+                status="error",
+                share_url=effective_url,
+                name=name,
+                size=size,
+                message=f"ajaxm.php 请求目标不安全，已拦截: {exc}",
             )
         except httpx.HTTPError as exc:
             return LanzouParseResult(
@@ -541,7 +1037,16 @@ class LanzouClient:
             name = str(data["inf"])
 
         download_url = f"{dom}/file/{path_part}"
-        direct_url = await self._resolve_direct_redirect(download_url)
+        try:
+            direct_url = await self._resolve_direct_redirect(download_url)
+        except LanzouSSRFError as exc:
+            return LanzouParseResult(
+                status="error",
+                share_url=effective_url,
+                name=name,
+                size=size,
+                message=f"下载中转地址不安全，已拦截: {exc}",
+            )
 
         return LanzouParseResult(
             status="ok",
@@ -551,3 +1056,4 @@ class LanzouClient:
             download_url=download_url,
             direct_url=direct_url,
         )
+
