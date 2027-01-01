@@ -10,7 +10,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
-from .client import LanzouClient
+from .client import LanzouClient, is_allowed_lanzou_host
 
 
 class LanzouCloudPlugin(Star):
@@ -28,6 +28,12 @@ class LanzouCloudPlugin(Star):
             str(self.config.get("default_domain", "www.lanzoup.com") or "").strip()
             or "www.lanzoup.com"
         )
+        if not is_allowed_lanzou_host(default_domain):
+            logger.warning(
+                "LanzouCloud default_domain %r 不在官方白名单中，已回退为 www.lanzoup.com",
+                default_domain,
+            )
+            default_domain = "www.lanzoup.com"
         try:
             timeout = float(self.config.get("timeout", 20) or 20)
         except (TypeError, ValueError):
